@@ -68,3 +68,15 @@ class UpdateLLMConfigSchema(Schema):
     api_key: Optional[str] = None
     system_prompt: Optional[str] = None
     is_active: Optional[bool] = None
+
+class FileUploadResponseSchema(Schema):
+    filename: str
+    file_type: str
+    total_chunks: int
+    chunk_ids: List[str]
+    status: str
+
+class FileUploadBatchResponseSchema(Schema):
+    files: List[FileUploadResponseSchema]
+    total_files: int
+    total_chunks: int

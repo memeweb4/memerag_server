@@ -1,13 +1,18 @@
-from ninja import NinjaAPI, Router
+import os
+import tempfile
+from ninja import NinjaAPI, Router, File
+from ninja.files import UploadedFile
 from .vector_db import db_service
 from .models import LLMConfig
+from .file_parser import process_file, SUPPORTED_EXTENSIONS
 from django.shortcuts import get_object_or_404
 from django.http import StreamingHttpResponse
 from .schemas import (
-    CollectionSchema, CreateCollectionSchema, AddDocumentsSchema, 
+    CollectionSchema, CreateCollectionSchema, AddDocumentsSchema,
     QuerySchema, UpdateDocumentSchema, DocumentListResponseSchema,
     ChatRequestSchema, ChatResponseSchema,
-    LLMConfigSchema, CreateLLMConfigSchema, UpdateLLMConfigSchema
+    LLMConfigSchema, CreateLLMConfigSchema, UpdateLLMConfigSchema,
+    FileUploadResponseSchema, FileUploadBatchResponseSchema
 )
 from typing import List, Generator
 import json
@@ -18,14 +23,14 @@ logger = logging.getLogger(__name__)
 
 api = NinjaAPI(title="Zvec Manager API", description="API for managing vector database")
 
-# --- Collection Router ---
-collection_router = Router()
+# --- Collections Router (combined) ---
+collections_router = Router()
 
-@collection_router.get("/", response=List[CollectionSchema])
+@collections_router.get("/", response=List[CollectionSchema])
 def list_collections(request):
     return db_service.list_collections()
 
-@collection_router.post("/")
+@collections_router.post("/")
 def create_collection(request, payload: CreateCollectionSchema):
     try:
         db_service.create_collection(name=payload.name, metadata=payload.metadata)
@@ -33,15 +38,114 @@ def create_collection(request, payload: CreateCollectionSchema):
     except Exception as e:
         return api.create_response(request, {"error": str(e)}, status=400)
 
-@collection_router.get("/{name}")
+@collections_router.get("/{name}/documents", response=DocumentListResponseSchema)
+def list_documents(request, name: str, limit: int = 10, offset: int = 0):
+    try:
+        return db_service.get_documents(name, limit, offset)
+    except Exception as e:
+        return api.create_response(request, {"error": str(e)}, status=400)
+
+@collections_router.post("/{name}/documents")
+def add_documents(request, name: str, payload: AddDocumentsSchema):
+    try:
+        return db_service.add_documents(name, payload.documents, payload.metadatas, payload.ids)
+    except Exception as e:
+        return api.create_response(request, {"error": str(e)}, status=400)
+
+@collections_router.post("/{name}/documents/upload", response=FileUploadBatchResponseSchema)
+def upload_files(request, name: str, files: List[UploadedFile] = File(...)):
+    file_results = []
+    total_chunks = 0
+
+    for uploaded_file in files:
+        filename = uploaded_file.name
+        _, ext = os.path.splitext(filename.lower())
+
+        if ext not in SUPPORTED_EXTENSIONS:
+            file_results.append({
+                'filename': filename,
+                'file_type': ext,
+                'total_chunks': 0,
+                'chunk_ids': [],
+                'status': f'error: unsupported file type {ext}'
+            })
+            continue
+
+        try:
+            suffix = ext if ext else '.tmp'
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                for chunk in uploaded_file.chunks():
+                    tmp.write(chunk)
+                tmp_path = tmp.name
+
+            chunks = process_file(tmp_path, filename)
+            os.unlink(tmp_path)
+
+            if not chunks:
+                file_results.append({
+                    'filename': filename,
+                    'file_type': ext,
+                    'total_chunks': 0,
+                    'chunk_ids': [],
+                    'status': 'warning: no text extracted'
+                })
+                continue
+
+            documents = [c['document'] for c in chunks]
+            metadatas = [c['metadata'] for c in chunks]
+            ids = [c['id'] for c in chunks]
+
+            db_service.add_documents(name, documents, metadatas, ids)
+
+            file_results.append({
+                'filename': filename,
+                'file_type': ext,
+                'total_chunks': len(chunks),
+                'chunk_ids': ids,
+                'status': 'success'
+            })
+            total_chunks += len(chunks)
+
+        except Exception as e:
+            logger.error(f"Error processing file {filename}: {e}")
+            file_results.append({
+                'filename': filename,
+                'file_type': ext,
+                'total_chunks': 0,
+                'chunk_ids': [],
+                'status': f'error: {str(e)}'
+            })
+
+    return {
+        'files': file_results,
+        'total_files': len(files),
+        'total_chunks': total_chunks
+    }
+
+@collections_router.delete("/{name}/documents/{doc_id}")
+def delete_document(request, name: str, doc_id: str):
+    try:
+        db_service.delete_documents(name, [doc_id])
+        return {"success": True}
+    except Exception as e:
+        return api.create_response(request, {"error": str(e)}, status=400)
+
+@collections_router.put("/{name}/documents/{doc_id}")
+def update_document(request, name: str, doc_id: str, payload: UpdateDocumentSchema):
+    try:
+        db_service.update_document(name, doc_id, payload.document, payload.metadata)
+        return {"success": True}
+    except Exception as e:
+        return api.create_response(request, {"error": str(e)}, status=400)
+
+@collections_router.get("/{name}")
 def get_collection(request, name: str):
     try:
         col = db_service.get_collection(name)
         display_name = col.metadata.get("display_name", col.name) if col.metadata else col.name
-        # Get documents as well
         docs = db_service.get_documents(name)
         return {
-            "name": display_name, 
+            "name": display_name,
             "metadata": col.metadata,
             "ids": docs["ids"],
             "documents": docs["documents"],
@@ -51,7 +155,7 @@ def get_collection(request, name: str):
         logger.error(f"Error getting collection {name}: {e}")
         return api.create_response(request, {"error": str(e)}, status=404)
 
-@collection_router.delete("/{name}")
+@collections_router.delete("/{name}")
 def delete_collection(request, name: str):
     try:
         db_service.delete_collection(name)
@@ -59,45 +163,7 @@ def delete_collection(request, name: str):
     except Exception as e:
         return api.create_response(request, {"error": str(e)}, status=400)
 
-api.add_router("/collections", collection_router)
-
-
-# --- Document Router ---
-document_router = Router()
-
-@document_router.get("/{name}/documents", response=DocumentListResponseSchema)
-def list_documents(request, name: str, limit: int = 10, offset: int = 0):
-    try:
-        return db_service.get_documents(name, limit, offset)
-    except Exception as e:
-        return api.create_response(request, {"error": str(e)}, status=400)
-
-@document_router.post("/{name}/documents")
-def add_documents(request, name: str, payload: AddDocumentsSchema):
-    try:
-        return db_service.add_documents(name, payload.documents, payload.metadatas, payload.ids)
-    except Exception as e:
-        return api.create_response(request, {"error": str(e)}, status=400)
-
-@document_router.delete("/{name}/documents/{doc_id}")
-def delete_document(request, name: str, doc_id: str):
-    try:
-        db_service.delete_documents(name, [doc_id])
-        return {"success": True}
-    except Exception as e:
-        return api.create_response(request, {"error": str(e)}, status=400)
-    
-@document_router.put("/{name}/documents/{doc_id}")
-def update_document(request, name: str, doc_id: str, payload: UpdateDocumentSchema):
-    try:
-        db_service.update_document(name, doc_id, payload.document, payload.metadata)
-        return {"success": True}
-    except Exception as e:
-        return api.create_response(request, {"error": str(e)}, status=400)
-
-api.add_router("/collections", document_router) # Note: document_router uses paths relative to /collections, but ninja routes are prefix based. 
-# Wait, document_router routes start with /{name}/documents. 
-# So if I mount it at /collections, it becomes /collections/{name}/documents. Correct.
+api.add_router("/collections", collections_router)
 
 
 # --- LLM Config Router ---
